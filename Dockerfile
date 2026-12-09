@@ -22,7 +22,8 @@ RUN chmod +x /app/scripts/build_samples.sh \
     && (/app/scripts/build_samples.sh /app/samples || true) \
     && python3 -I -c "import sys; sys.path.insert(0, '/app'); from qc_diag import elf; \
 assert elf.parse_build_id(open('/app/samples/libqc_grader-v1.so','rb').read()); \
-assert elf.parse_build_id(open('/app/samples/libqc_grader-v2.so','rb').read())"
+assert elf.parse_build_id(open('/app/samples/libqc_grader-v2.so','rb').read()); \
+assert elf.parse_build_id(open('/app/samples/libqc_grader-nocb.so','rb').read())"
 
 EXPOSE 8099
 

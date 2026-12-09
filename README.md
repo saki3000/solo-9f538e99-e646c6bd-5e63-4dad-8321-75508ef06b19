@@ -47,11 +47,18 @@ Requires Python 3.9+ on Linux (glibc) with `libc.so.6`. No third-party packages.
 | --- | --- | --- |
 | `libqc_grader-v1.so` | `v1-20241105-ab12cd` | `5e632359f4b2975b01b53dd5490aab918c9692f0` |
 | `libqc_grader-v2.so` | `v2-20241202-feed99` | `3da43431d248ea9d97064bb692229ed7b03a38b9` |
+| `libqc_grader-nocb.so` | `nocb-20241209-badbad` | `e98c492c51bcb641e3b842a90da7d6878db5af35` |
 
-Both export the same `qc_callback`, `qc_callback_level` (both return level 2)
-and file name (`-soname libqc_grader.so`). Only the build ID distinguishes them.
-Sources are in `samples/plugin_v1.c` / `plugin_v2.c`; `scripts/build_samples.sh`
-rebuilds them with `gcc -shared -fPIC -Wl,--build-id=sha1`.
+Both real builds export the same `qc_callback`, `qc_callback_level` (both
+return level 2) and file name (`-soname libqc_grader.so`). Only the build ID
+distinguishes them. Sources are in `samples/plugin_v1.c` / `plugin_v2.c`;
+`scripts/build_samples.sh` rebuilds them with
+`gcc -shared -fPIC -Wl,--build-id=sha1`.
+
+`libqc_grader-nocb.so` (source `samples/plugin_nocb.c`) is the deliberately
+incompatible build: a valid ELF with a build ID, but **no `qc_callback`
+export**. It reproduces "operators dropped the wrong file onto the live path"
+and is used by the failed-swap tests.
 
 ## API
 
@@ -119,7 +126,8 @@ POST /replays/{id}/claim   {"max": 8}
      "build_id": "5e63...92f0", "plugin_generation": 1,
      "completed_after_swap": true, "bound_generation_current_at_completion": false, ...}
   ],
-  "paused": false, "done": true, "backlog": 0
+  "paused": false, "done": true, "backlog": 0,
+  "state": "done", "failed": false, "failure": null
 }
 ```
 
@@ -138,8 +146,34 @@ Completed-but-unclaimed results live in a bounded in-memory backlog.
   `read_pauses`. Nothing is lost and no batch is duplicated.
 * A successful `claim` frees slots and resumes the replay automatically, so a
   caller can drain even a paused replay with repeated `claim` calls.
-* `state` is `running`, `paused_waiting_for_read` or `done`. Stats are
-  cumulative per replay; `read_pauses` counts waits for the reader.
+* `state` is `running`, `paused_waiting_for_read`, `failed_swap` or `done`.
+  Stats are cumulative per replay; `read_pauses` counts waits for the reader.
+
+## Failed swaps
+
+A swap source can be an ELF that is not a loadable grading plugin — for
+example a build that forgot to export `qc_callback`. The swap is
+transactional:
+
+* The incoming build is copied to a fresh snapshot and loaded/verified (build
+  ID present, `qc_callback` resolvable via `dladdr`) **before** the live plugin
+  path is touched. A bad source therefore never overwrites the live file and
+  never becomes a loaded generation.
+* On failure nothing is committed: the loaded generation and the replay's live
+  plugin file stay on the previous build, and no snapshot for the failed
+  generation is left on disk. `stats.swap_failures` is incremented and the
+  replay enters `failed_swap`.
+* `GET /replays/{id}` (and `claim`) report `failed: true`, `state:
+  "failed_swap"`, `next_step: "swap"` and a `failure` object with the `source`,
+  `event_index`, `attempted_generation`, the loader `reason`, and
+  `live_generation`.
+* A `claim` that runs into the failing swap still delivers every result it
+  took out of the backlog in that call; the failure is reported in the same
+  response rather than raised as a load error.
+* Put the correct build back at the source path and call
+  `POST /replays/{id}/advance`; the swap is retried from the same timeline
+  index and, once it loads, the original replay resumes (subsequent batches are
+  attributed to the new generation). `swap_failures` keeps the history.
 
 ## How attribution stays correct
 
@@ -185,4 +219,6 @@ python3 -I -m unittest discover -s tests -t . -v
 The suite dlopens real samples in-process and starts the real HTTP server in a
 child process; it covers late completions after a swap, claims after unload,
 backlog pause/resume with peak and pause counts, exactly-once delivery, order,
-64-batch replays and validation errors.
+64-batch replays, failed swaps to an incompatible ELF (claim still delivers,
+state reports the reason, `/advance` resumes after the source is fixed) and
+validation errors.

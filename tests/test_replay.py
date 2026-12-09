@@ -22,6 +22,8 @@ from qc_diag.replay import MAX_BACKLOG, MAX_BATCHES, Replay, ReplayError  # noqa
 SAMPLES = os.path.join(ROOT, "samples")
 V1 = os.path.join(SAMPLES, "libqc_grader-v1.so")
 V2 = os.path.join(SAMPLES, "libqc_grader-v2.so")
+# Valid ELF with a build ID, but no qc_callback export.
+NOCB = os.path.join(SAMPLES, "libqc_grader-nocb.so")
 
 
 def _ids():
@@ -177,6 +179,119 @@ class BackpressureTests(ReplayTestCase):
         self.assertEqual(rp.state()["stats"]["claimed"], 0)
         self.assertEqual(rp.advance(10)["state"], "done")
         self.assertEqual(len(rp.claim(5)), 1)
+
+
+class FailedSwapTests(ReplayTestCase):
+    """A swap to an incompatible build must be contained, not thrown."""
+
+    def make_with_bad_swap(self, extra=()):
+        # The caller-supplied swap source lives outside the samples dir, so
+        # "putting the correct file back" is just rewriting that file.
+        bad_source = os.path.join(self.tmp, "incoming.so")
+        shutil.copyfile(NOCB, bad_source)
+        tl = (
+            [{"type": "dispatch", "batch_no": "%d" % i} for i in range(9)]
+            + [{"type": "complete", "batch_no": "%d" % i} for i in range(9)]
+            + [{"type": "swap", "source": bad_source}]
+            + list(extra)
+        )
+        live = os.path.join(self.tmp, "live", "libqc_grader.so")
+        os.makedirs(os.path.dirname(live), exist_ok=True)
+        with open(V1, "rb") as src, open(live, "wb") as out:
+            out.write(src.read())
+        rp = Replay(
+            plugin_path=live,
+            timeline=tl,
+            workdir=os.path.join(self.tmp, "work"),
+            auto_start=True,
+        )
+        self.addCleanup(rp.close)
+        return rp, live
+
+    def test_claim_from_paused_replay_delivers_results_then_fails(self):
+        # 8 completions fill the backlog and pause; the swap follows.  A claim
+        # frees slots, so the pump runs into the swap.  It must not raise and
+        # must return the results it took out of the backlog.
+        rp, live = self.make_with_bad_swap()
+        self.assertEqual(rp.state()["state"], "paused_waiting_for_read")
+        results = rp.claim(8)
+        self.assertEqual([r["batch_no"] for r in results], ["%d" % i for i in range(8)])
+        state = rp.state()
+        self.assertEqual(state["state"], "failed_swap")
+        self.assertTrue(state["failed"])
+        self.assertEqual(state["failure"]["event"], "swap")
+        self.assertEqual(state["failure"]["attempted_generation"], 2)
+        self.assertIn("qc_callback", state["failure"]["reason"])
+        self.assertEqual(state["next_step"], "swap")
+        self.assertEqual(state["stats"]["claimed"], 8)
+        self.assertEqual(state["stats"]["swap_failures"], 1)
+        # Nothing was committed: old build still loaded, live file unchanged,
+        # only the successful generation's snapshot exists.
+        self.assertEqual([g["generation"] for g in state["generations"]], [1])
+        self.assertTrue(state["generations"][0]["loaded"])
+        with open(live, "rb") as fh, open(V1, "rb") as old:
+            self.assertEqual(fh.read(), old.read())
+        snapshots = os.listdir(os.path.join(rp.workdir, "generations"))
+        self.assertEqual(snapshots, ["gen-0001.so"])
+
+    def test_remaining_backlog_survives_failure(self):
+        rp, _ = self.make_with_bad_swap()
+        # Claim fewer than 8 so one completion is still blocked behind the pause.
+        first = rp.claim(3)
+        self.assertEqual(len(first), 3)
+        state = rp.state()
+        self.assertEqual(state["state"], "failed_swap")
+        # The paused completion was recorded by the resumed pump; backlog holds
+        # the outstanding results, exactly once each.
+        self.assertEqual(state["backlog"], 6)  # 9 completed - 3 claimed
+        rest = rp.claim(10)
+        self.assertEqual(len(rest), 6)
+        self.assertEqual(len(first) + len(rest), 9)
+        self.assertEqual(
+            {r["batch_no"] for r in first + rest}, {"%d" % i for i in range(9)}
+        )
+
+    def test_advance_after_restoring_source_resumes_and_attributes(self):
+        rp, _ = self.make_with_bad_swap(
+            extra=[
+                {"type": "dispatch", "batch_no": "AFTER"},
+                {"type": "complete", "batch_no": "AFTER"},
+            ]
+        )
+        rp.claim(8)
+        self.assertEqual(rp.state()["state"], "failed_swap")
+        rp.claim(10)  # drain everything, so only the swap remains
+        self.assertEqual(rp.state()["state"], "failed_swap")
+        # Put the correct new build back at the source path and step on.
+        with open(rp.timeline[rp._index]["source"], "wb") as out:
+            with open(V2, "rb") as fixed:
+                out.write(fixed.read())
+        state = rp.advance()
+        self.assertEqual(state["state"], "done")
+        self.assertFalse(state["failed"])
+        self.assertEqual(state["stats"]["swap_failures"], 1)
+        gens = {g["generation"]: g for g in state["generations"]}
+        self.assertEqual(set(gens), {1, 2})
+        self.assertFalse(gens[1]["loaded"])
+        self.assertTrue(gens[2]["loaded"])
+        self.assertEqual(gens[2]["build_id"], V2_ID)
+        results = rp.claim(10)
+        self.assertEqual([r["batch_no"] for r in results], ["AFTER"])
+        after = results[0]
+        self.assertEqual(after["build_id"], V2_ID)
+        self.assertEqual(after["plugin_generation"], 2)
+
+    def test_valid_source_still_swaps_normally(self):
+        rp, _ = self.make_with_bad_swap()
+        rp.claim(8)
+        self.assertEqual(rp.state()["state"], "failed_swap")
+        source = rp.timeline[rp._index]["source"]
+        with open(source, "wb") as out:
+            with open(V2, "rb") as fixed:
+                out.write(fixed.read())
+        state = rp.advance()
+        self.assertEqual(state["state"], "done")
+        self.assertEqual(len(state["generations"]), 2)
 
 
 class ValidationTests(ReplayTestCase):

@@ -312,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
         if max_results > MAX_BATCHES:
             raise ReplayError(f"max must be <= {MAX_BATCHES}")
         results = rp.claim(max_results=max_results)
+        state = rp.state()
         self._send(
             HTTPStatus.OK,
             {
@@ -319,8 +320,11 @@ class Handler(BaseHTTPRequestHandler):
                 "count": len(results),
                 "results": results,
                 "paused": rp.paused,
+                "failed": state["failed"],
+                "failure": state["failure"],
                 "done": rp.done,
-                "backlog": len(rp._backlog),
+                "backlog": state["backlog"],
+                "state": state["state"],
             },
         )
 

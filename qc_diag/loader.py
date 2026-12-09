@@ -24,7 +24,6 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
-import shutil
 from dataclasses import dataclass
 from typing import Optional
 
@@ -222,19 +221,57 @@ class PluginStore:
         self.current: Optional[PluginGeneration] = None
         self.generations: list[PluginGeneration] = []
 
+    def snapshot_bytes(self, payload: bytes, live_path: str) -> PluginGeneration:
+        """Write *payload* to a private snapshot file and load it.
+
+        Nothing is committed on failure: if the bytes are not a loadable plugin
+        the snapshot file is removed, the generation counter is rolled back and
+        the exception is re-raised.  Callers therefore only ever observe
+        snapshots for generations that actually loaded.
+        """
+        self._counter += 1
+        gen = self._counter
+        dst = os.path.join(self.workdir, f"gen-{gen:04d}.so")
+        try:
+            with open(dst, "wb") as out:
+                out.write(payload)
+            snap = PluginGeneration(gen, os.path.abspath(live_path), dst)
+            snap.load()
+        except BaseException:
+            if self._counter == gen:
+                self._counter -= 1
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+        return snap
+
     def snapshot_live(self, live_path: str) -> PluginGeneration:
         """Copy the current file at *live_path* into a private snapshot and load it.
 
         The copy is loaded immediately so the image is bound at dispatch time.
         """
-        self._counter += 1
-        gen = self._counter
-        dst = os.path.join(self.workdir, f"gen-{gen:04d}.so")
-        with open(live_path, "rb") as src, open(dst, "wb") as out:
-            shutil.copyfileobj(src, out, 64 * 1024)
-        snap = PluginGeneration(gen, os.path.abspath(live_path), dst)
-        snap.load()
-        return snap
+        with open(live_path, "rb") as src:
+            payload = src.read()
+        return self.snapshot_bytes(payload, live_path)
+
+    def discard(self, snap: PluginGeneration) -> None:
+        """Drop a snapshot that was loaded but never committed to a replay.
+
+        Used when installing a new live file fails after the new generation
+        already loaded: the handle is closed, the private file is deleted and
+        the generation counter is rolled back so the aborted attempt leaves no
+        trace on disk or in the generation sequence.
+        """
+        if snap.loaded:
+            snap.unload()
+        try:
+            os.unlink(snap.snapshot.snapshot_path)
+        except OSError:
+            pass
+        if self._counter == snap.generation:
+            self._counter -= 1
 
     def install(self, snap: PluginGeneration) -> None:
         """Make *snap* the current plugin (loading it if necessary)."""

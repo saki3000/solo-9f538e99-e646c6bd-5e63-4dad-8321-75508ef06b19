@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the two sample grading-plugin ELF builds.
+# Build the sample grading-plugin ELF builds.
 
 set -euo pipefail
 
@@ -15,7 +15,10 @@ build() {
 
 build "$dir/plugin_v1.c" "$dir/libqc_grader-v1.so"
 build "$dir/plugin_v2.c" "$dir/libqc_grader-v2.so"
+# Incompatible build: valid ELF, but no qc_callback export.
+build "$dir/plugin_nocb.c" "$dir/libqc_grader-nocb.so"
 
 build_id() { readelf -n "$1" | awk '/Build ID/ {print $3}'; }
-echo "v1 build id: $(build_id "$dir/libqc_grader-v1.so")"
-echo "v2 build id: $(build_id "$dir/libqc_grader-v2.so")"
+echo "v1 build id:   $(build_id "$dir/libqc_grader-v1.so")"
+echo "v2 build id:   $(build_id "$dir/libqc_grader-v2.so")"
+echo "nocb build id: $(build_id "$dir/libqc_grader-nocb.so")"

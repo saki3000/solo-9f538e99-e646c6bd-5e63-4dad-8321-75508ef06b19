@@ -120,12 +120,14 @@ class Replay:
         self._index = 0
         self._swap_done = False
         self._paused = False
+        self._failed: Optional[dict] = None
         self._claimed = 0
         self._claimed_results: list[dict] = []
         self.stats = {
             "backlog_peak": 0,
             "read_pauses": 0,
             "events_processed": 0,
+            "swap_failures": 0,
             "batches": len({e["batch_no"] for e in self.timeline if "batch_no" in e}),
             "dispatched": 0,
             "completed": 0,
@@ -143,6 +145,11 @@ class Replay:
             return self._paused
 
     @property
+    def failed(self) -> bool:
+        with self._lock:
+            return self._failed is not None
+
+    @property
     def done(self) -> bool:
         with self._lock:
             return self._index >= len(self.timeline)
@@ -156,6 +163,8 @@ class Replay:
                 "created_at": self.created_at,
                 "state": self._state_name(),
                 "paused": self._paused,
+                "failed": self._failed is not None,
+                "failure": dict(self._failed) if self._failed else None,
                 "done": self._index >= len(self.timeline),
                 "next_step": (
                     self.timeline[self._index]["type"]
@@ -178,6 +187,7 @@ class Replay:
                 "backlog": len(self._backlog),
                 "backlog_capacity": MAX_BACKLOG,
                 "paused": self._paused,
+                "failed": self._failed is not None,
                 "state": self._state_name(),
             }
 
@@ -189,6 +199,8 @@ class Replay:
         self._journal.flush()
 
     def _state_name(self) -> str:
+        if self._failed is not None:
+            return "failed_swap"
         if self._paused:
             return "paused_waiting_for_read"
         if self._index >= len(self.timeline):
@@ -198,13 +210,23 @@ class Replay:
     # ------------------------------------------------------------------- pump
     def advance(self, max_events: Optional[int] = None) -> dict:
         with self._lock:
+            if self._failed is not None:
+                # An explicit advance is the caller's signal to retry the
+                # failed swap.  The source file is re-read, so restoring the
+                # correct build and advancing resumes the original replay.
+                self._failed = None
+                self._journal_write(
+                    {"event": "swap_retry", "event_index": self._index}
+                )
             self._pump(max_events=max_events)
             return self.state()
 
     def _pump(self, max_events: Optional[int] = None) -> None:
-        """Process timeline events until paused, exhausted, or max_events."""
+        """Process timeline events until paused, failed, exhausted or max_events."""
         processed = 0
         while self._index < len(self.timeline):
+            if self._failed is not None:
+                break
             if max_events is not None and processed >= max_events:
                 break
             step = self.timeline[self._index]
@@ -216,7 +238,16 @@ class Replay:
                 self.stats["read_pauses"] += 1
                 break
             self._paused = False
-            self._apply(step)
+            if step["type"] == "swap":
+                # A swap that fails is a recordable outcome, not an exception:
+                # the event stays at the head of the timeline so the replay can
+                # be retried with a fixed source, and callers still receive
+                # whatever was already claimed.
+                ok = self._swap(step["source"])
+                if not ok:
+                    break
+            else:
+                self._apply(step)
             self._index += 1
             processed += 1
             self.stats["events_processed"] += 1
@@ -228,8 +259,6 @@ class Replay:
             self._dispatch(step["batch_no"])
         elif kind == "complete":
             self._complete(step["batch_no"])
-        elif kind == "swap":
-            self._swap(step["source"])
 
     def _dispatch(self, batch_no: str) -> None:
         gen = self._store.current
@@ -284,23 +313,57 @@ class Replay:
             }
         )
 
-    def _swap(self, source: Optional[str]) -> None:
+    def _swap(self, source: Optional[str]) -> bool:
+        """Install the swap source as the live plugin.  Returns success.
+
+        The install is transactional: the new generation is verified (ELF
+        build ID + ``qc_callback`` resolvable through ``dladdr``) *before*
+        anything is committed.  On failure the live plugin file, the loaded
+        generation and the snapshot directory are all left exactly as they
+        were, and the reason is recorded for the status endpoint.
+        """
         if self._swap_done:
             raise ReplayError("timeline contains more than one swap")
         if not source:
             raise ReplayError("swap event needs a source file")
         source = os.path.abspath(source)
-        if not os.path.isfile(source):
-            raise ReplayError(f"swap source not found: {source}")
-        # The replacement keeps the live plugin's file name; operators drop
-        # the new build onto the same path.
-        tmp = f"{self.plugin_path}.swap-{self.id}-{self._index}"
-        with open(source, "rb") as src, open(tmp, "wb") as out:
-            out.write(src.read())
-        os.replace(tmp, self.plugin_path)
-        new_gen = self._store.snapshot_live(self.plugin_path)
-        old = self._store.current
-        self._store.install(new_gen)
+        attempted_at = len(self._store.generations) + 1
+        try:
+            if not os.path.isfile(source):
+                raise ReplayError(f"swap source not found: {source}")
+            with open(source, "rb") as fh:
+                payload = fh.read()
+            if not payload:
+                raise ReplayError(f"swap source is empty: {source}")
+            # Load and verify the incoming build from memory, before touching
+            # the live path.  A missing export, a bad ELF or an ambiguous
+            # image fails here with the replay untouched.
+            new_gen = self._store.snapshot_bytes(payload, self.plugin_path)
+            old = self._store.current
+            try:
+                # Only now atomically replace the live plugin path; operators
+                # drop the new build onto the same file name.
+                tmp = f"{self.plugin_path}.swap-{self.id}-{self._index}"
+                try:
+                    with open(tmp, "wb") as out:
+                        out.write(payload)
+                    os.replace(tmp, self.plugin_path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                self._store.install(new_gen)
+            except BaseException:
+                self._store.discard(new_gen)
+                raise
+        except ReplayError:
+            raise
+        except Exception as exc:
+            self._note_swap_failure(source, attempted_at, exc)
+            return False
+
         self._journal_write(
             {
                 "event": "swap",
@@ -317,6 +380,31 @@ class Replay:
         if old is not None:
             old.unload()
         self._swap_done = True
+        return True
+
+    def _note_swap_failure(self, source: str, attempted_at: int, exc: Exception) -> None:
+        reason = f"{type(exc).__name__}: {exc}"
+        self.stats["swap_failures"] += 1
+        self._failed = {
+            "event": "swap",
+            "event_index": self._index,
+            "source": source,
+            "attempted_generation": attempted_at,
+            "reason": reason,
+            "at": _now(),
+            "live_generation": (
+                self._store.current.generation if self._store.current else None
+            ),
+        }
+        self._journal_write(
+            {
+                "event": "swap_failed",
+                "source": source,
+                "attempted_generation": attempted_at,
+                "reason": reason,
+                "live_generation": self._failed["live_generation"],
+            }
+        )
 
     # ----------------------------------------------------------------- claim
     def claim(self, max_results: int = 1) -> list[dict]:
@@ -333,7 +421,9 @@ class Replay:
                 self._claimed_results.append(entry)
                 claimed.append(entry)
             # A read may have freed backlog capacity; resume immediately so a
-            # caller that keeps claiming drains the timeline too.
+            # caller that keeps claiming drains the timeline too.  A failing
+            # swap stops the pump but must not throw away the results just
+            # claimed, so failures are absorbed here and surfaced via state.
             if self._paused or (self._backlog and self._index < len(self.timeline)):
                 self._pump()
             if claimed:

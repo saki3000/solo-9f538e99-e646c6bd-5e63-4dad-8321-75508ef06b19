@@ -26,6 +26,9 @@ from qc_diag import elf  # noqa: E402
 SAMPLES = os.path.join(ROOT, "samples")
 V1_ID = elf.parse_build_id(open(os.path.join(SAMPLES, "libqc_grader-v1.so"), "rb").read())
 V2_ID = elf.parse_build_id(open(os.path.join(SAMPLES, "libqc_grader-v2.so"), "rb").read())
+NOCB_ID = elf.parse_build_id(
+    open(os.path.join(SAMPLES, "libqc_grader-nocb.so"), "rb").read()
+)
 
 
 def _free_port():
@@ -295,3 +298,88 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, body = self.srv.get(f"/replays/{rid}")
         self.assertEqual(status, 404)
+
+
+class FailedSwapApiTests(unittest.TestCase):
+    """HTTP contract for a swap whose source is an incompatible build."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ServerProcess()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.close()
+
+    def _swap_sandbox(self):
+        return os.path.join(SAMPLES, "libqc_grader-nocb.so")
+
+    def make_replay(self, tl, **kw):
+        status, body = self.srv.post("/replays/batch", {"timeline": tl, **kw})
+        self.assertEqual(status, 201, body)
+        return body["replay_id"], body["state"]
+
+    def test_claim_after_failed_swap_returns_backlog_and_reports_status(self):
+        tl = [{"type": "dispatch", "batch_no": f"L{i}"} for i in range(9)]
+        tl += [{"type": "complete", "batch_no": f"L{i}"} for i in range(9)]
+        tl.append({"type": "swap", "source": "libqc_grader-nocb.so"})
+        rid, state = self.make_replay(tl)
+        self.assertEqual(state["state"], "paused_waiting_for_read")
+        self.assertEqual(state["backlog"], 8)
+
+        status, body = self.srv.post(f"/replays/{rid}/claim", {"max": 8})
+        self.assertEqual(status, 200, body)
+        # The claim still delivers what it took out of the backlog.
+        self.assertEqual(body["count"], 8)
+        self.assertEqual([r["batch_no"] for r in body["results"]],
+                         [f"L{i}" for i in range(8)])
+        self.assertEqual(body["state"], "failed_swap")
+        self.assertTrue(body["failed"])
+        self.assertEqual(body["failure"]["event"], "swap")
+        self.assertIn("qc_callback", body["failure"]["reason"])
+
+        status, state = self.srv.get(f"/replays/{rid}")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["state"], "failed_swap")
+        self.assertEqual(state["next_step"], "swap")
+        self.assertEqual(state["failure"]["source"], self._swap_sandbox())
+        self.assertEqual(state["stats"]["claimed"], 8)
+        self.assertEqual(state["stats"]["swap_failures"], 1)
+
+        status, results = self.srv.get(f"/replays/{rid}/results")
+        self.assertEqual(results["count"], 8)
+        for entry in results["results"]:
+            self.assertEqual(entry["build_id"], V1_ID)
+            self.assertEqual(entry["plugin_generation"], 1)
+
+        # Only the successfully loaded generation is on disk.
+        rdir = os.path.join(self.srv.workdir, rid, "work", "generations")
+        self.assertEqual(os.listdir(rdir), ["gen-0001.so"])
+        # And the live plugin file in the replay directory is still v1.
+        live = os.path.join(self.srv.workdir, rid, "libqc_grader-v1.so")
+        with open(live, "rb") as fh, open(os.path.join(SAMPLES, "libqc_grader-v1.so"), "rb") as old:
+            self.assertEqual(fh.read(), old.read())
+
+    def test_retry_until_source_is_fixed_via_advance(self):
+        src = os.path.join(SAMPLES, "libqc_grader-nocb.so")
+        tl = [
+            {"type": "dispatch", "batch_no": "OLD"},
+            {"type": "complete", "batch_no": "OLD"},
+            {"type": "swap", "source": src},
+            {"type": "dispatch", "batch_no": "NEW"},
+            {"type": "complete", "batch_no": "NEW"},
+        ]
+        rid, _ = self.make_replay(tl)
+        self.assertEqual(self.srv.get(f"/replays/{rid}")[1]["state"], "failed_swap")
+        # Retrying while the incompatible file is still in place must stay
+        # failed (no partial install) and must not raise.
+        status, state = self.srv.post(f"/replays/{rid}/advance", {})
+        self.assertEqual(status, 200, state)
+        self.assertEqual(state["state"], "failed_swap")
+        self.assertEqual(state["stats"]["swap_failures"], 2)
+        self.assertEqual(state["next_step"], "swap")
+        # The batch dispatched before the swap is still claimable and attributed.
+        status, body = self.srv.post(f"/replays/{rid}/claim", {"max": 1})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["count"], 1)
+        self.assertEqual(body["results"][0]["build_id"], V1_ID)
