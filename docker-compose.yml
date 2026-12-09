@@ -1,0 +1,28 @@
+services:
+  qc-diag:
+    build: .
+    image: qc-grading-diagnostic:local
+    ports:
+      - "8099:8099"
+    environment:
+      QC_HOST: 0.0.0.0
+      QC_PORT: "8099"
+      # Default live plugin path.  Each replay copies this to its own private
+      # path, so replays never interfere with one another or with the file
+      # operators replace in production.
+      QC_PLUGIN: /app/samples/libqc_grader-v1.so
+      QC_SAMPLES_DIR: /app/samples
+      QC_WORKDIR: /tmp/qc-diag-work
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import json,urllib.request,sys; sys.exit(0 if json.load(urllib.request.urlopen('http://127.0.0.1:8099/health', timeout=2))['ok'] else 1)",
+        ]
+      interval: 10s
+      timeout: 2s
+      retries: 3
+      start_period: 3s
+    restart: unless-stopped
